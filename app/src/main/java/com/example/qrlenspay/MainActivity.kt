@@ -26,7 +26,6 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 /**
  * Lens entry describes one physical/logical back camera available on the device,
@@ -119,6 +118,20 @@ class MainActivity : AppCompatActivity() {
             )
             val focal = focalLengths?.firstOrNull() ?: continue
 
+            // Only keep sensors inside a resolution band that covers ultra-wide (~8MP)
+            // and macro (~2-5MP) lenses, while excluding the high-resolution main wide
+            // sensor (e.g. 64MP/108MP) and any pure depth sensor. This is tuned per the
+            // user's request to use Ultra-wide + Macro only, since the main wide lens
+            // was focusing poorly for close-range QR scanning on their device.
+            val pixelArray = camera2Info.getCameraCharacteristic(
+                CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE
+            )
+            val megapixels = pixelArray?.let { (it.width.toLong() * it.height.toLong()) / 1_000_000.0 } ?: 0.0
+            if (megapixels < MIN_USABLE_MEGAPIXELS || megapixels > MAX_USABLE_MEGAPIXELS) {
+                Log.d(TAG, "Skipping camera $cameraId (${"%.1f".format(megapixels)}MP) — outside Ultra-wide/Macro band")
+                continue
+            }
+
             lensOptions.add(
                 LensOption(
                     cameraId = cameraId,
@@ -133,29 +146,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (lensOptions.isEmpty()) {
-            // Fallback: just use the plain default back camera
+            // Fallback: just use the plain default back camera (only hit if neither
+            // ultra-wide nor macro survived the resolution-band filter above).
             lensOptions.add(
                 LensOption(
                     cameraId = "default",
                     selector = CameraSelector.DEFAULT_BACK_CAMERA,
                     focalLengthMm = 0f,
-                    label = "Wide (1x)"
+                    label = "Default"
                 )
             )
             return
         }
 
-        // Sort ascending by focal length: smallest focal length = widest field of view = ultra-wide.
+        // Sort ascending by focal length: smallest focal length = widest field of view = ultra-wide,
+        // the other short-focal-length sensor in this band is the macro lens.
         lensOptions.sortBy { it.focalLengthMm }
-        val mainFocal = lensOptions.minByOrNull { abs(it.focalLengthMm - lensOptions[lensOptions.size / 2].focalLengthMm) }?.focalLengthMm
-            ?: lensOptions.first().focalLengthMm
 
         val labeled = lensOptions.mapIndexed { index, lens ->
             val label = when {
-                lensOptions.size == 1 -> "Wide (1x)"
+                lensOptions.size == 1 -> "Ultra-wide"
                 index == 0 -> "Ultra-wide"
-                index == lensOptions.size - 1 && lensOptions.size > 2 -> "Telephoto"
-                lens.focalLengthMm == mainFocal -> "Wide (1x)"
+                index == 1 -> "Macro"
                 else -> "Lens ${index + 1}"
             }
             lens.copy(label = label)
@@ -163,8 +175,8 @@ class MainActivity : AppCompatActivity() {
         lensOptions.clear()
         lensOptions.addAll(labeled)
 
-        // Start on whichever is labeled "Wide (1x)" if present, else the first one.
-        currentLensIndex = lensOptions.indexOfFirst { it.label == "Wide (1x)" }.takeIf { it >= 0 } ?: 0
+        // Start on Ultra-wide (better field of view / focus distance for QR scanning).
+        currentLensIndex = 0
     }
 
     private fun switchToNextLens() {
@@ -285,5 +297,11 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "QRLensPay"
+
+        // Only sensors inside this resolution band are offered in the lens-switch list:
+        // this keeps Ultra-wide (~8MP) and Macro (~2-5MP) while excluding the high-res
+        // main wide sensor (64MP/108MP) and anything smaller than a real camera (e.g. 1MP).
+        private const val MIN_USABLE_MEGAPIXELS = 1.5
+        private const val MAX_USABLE_MEGAPIXELS = 20.0
     }
 }
